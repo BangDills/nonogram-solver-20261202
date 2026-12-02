@@ -1,5 +1,5 @@
-// Nonogram solver: exact line DP to a fixed point, a probing round over every unknown cell
-// (a value whose propagation contradicts is ruled out), then deterministic depth-first search.
+// Nonogram solver: exact line DP to a fixed point, probing ordered by the fewest line
+// completions, then a lazy depth-first search over the completions of the most constrained line.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -117,13 +117,19 @@ function lineSolve(n, clue, st) {
 }
 
 function makeCtx(grid, W, HT, rows, cols) {
+  const rowUnk = new Int32Array(HT), colUnk = new Int32Array(W);
+  let unknown = 0;
+  for (let y = 0; y < HT; y++) {
+    for (let x = 0; x < W; x++) {
+      if (grid[y * W + x] === UNK) { rowUnk[y]++; colUnk[x]++; unknown++; }
+    }
+  }
   return {
     grid, W, HT, rows, cols,
     buf: new Uint8Array(Math.max(W, HT)),
     queue: [], inQueue: new Uint8Array(HT + W),
-    rowCnt: new Int32Array(HT), colCnt: new Int32Array(W),
-    rowUnk: new Int32Array(HT), colUnk: new Int32Array(W),
-    dirty: [], unknown: 0,
+    rowCnt: new Int32Array(HT).fill(1), colCnt: new Int32Array(W).fill(1),
+    rowUnk, colUnk, dirty: [], unknown,
   };
 }
 
@@ -145,6 +151,11 @@ function solveAt(ctx, id) {
   off = base;
   for (let i = 0; i < n; i++, off += step) {
     if (buf[i] !== grid[off]) {
+      if (grid[off] === UNK) {
+        ctx.unknown--;
+        if (isRow) { ctx.rowUnk[id]--; ctx.colUnk[i]--; }
+        else { ctx.colUnk[id - HT]--; ctx.rowUnk[i]--; }
+      }
       grid[off] = buf[i];
       changed++;
       ctx.dirty.push(isRow ? HT + i : i);
@@ -154,7 +165,7 @@ function solveAt(ctx, id) {
 }
 
 /** Propagate to a fixed point, starting from `seed` lines (all of them when seed is null). */
-function propagate(ctx, seed, count = true) {
+function propagate(ctx, seed) {
   const { HT, W, queue, inQueue } = ctx;
   const total = HT + W;
   queue.length = 0;
@@ -177,37 +188,71 @@ function propagate(ctx, seed, count = true) {
       if (!inQueue[o]) { inQueue[o] = 1; queue.push(o); }
     }
   }
-  if (!count) return true;
-  ctx.rowUnk.fill(0, 0, HT);
-  ctx.colUnk.fill(0, 0, W);
-  let unknown = 0;
-  for (let y = 0; y < HT; y++) {
-    for (let x = 0; x < W; x++) {
-      if (ctx.grid[y * W + x] === UNK) { ctx.rowUnk[y]++; ctx.colUnk[x]++; unknown++; }
-    }
-  }
-  ctx.unknown = unknown;
   return true;
 }
 
-/** All consistent packings of line `id`, at most `limit` of them. */
-function placementsOf(ctx, id, limit) {
+/**
+ * Probe unknown cells, the ones whose two lines have the fewest completions first: a value
+ * whose propagation contradicts cannot hold, so the other one is fixed for good.
+ */
+function probe(ctx, scratch) {
+  const { W, HT } = ctx;
+  const cand = [];
+  for (let y = 0; y < HT; y++) {
+    if (!ctx.rowUnk[y]) continue;
+    for (let x = 0; x < W; x++) {
+      if (ctx.grid[y * W + x] !== UNK) continue;
+      const c = Math.min(ctx.rowCnt[y], ctx.colCnt[x]);
+      cand.push([c, y * W + x]);
+    }
+  }
+  cand.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let deduced = 0;
+  for (let k = 0; k < cand.length; k++) {
+    if (work > workCap) break;
+    const at = cand[k][1];
+    if (ctx.grid[at] !== UNK) continue;
+    const y = (at / W) | 0, x = at - y * W;
+    const lines = [y, HT + x];
+    scratch.grid.set(ctx.grid);
+    scratch.grid[at] = FIL;
+    if (!propagate(scratch, lines)) {
+      ctx.grid[at] = EMP;
+      if (!propagate(ctx, lines)) return -1;
+      deduced++;
+      continue;
+    }
+    scratch.grid.set(ctx.grid);
+    scratch.grid[at] = EMP;
+    if (!propagate(scratch, lines)) {
+      ctx.grid[at] = FIL;
+      if (!propagate(ctx, lines)) return -1;
+      deduced++;
+    }
+  }
+  return deduced;
+}
+
+/**
+ * Call `apply` with every completion of line `id` that fits the current state, in a fixed
+ * order (blocks leftmost first), until `apply` returns true or the work budget ends.
+ */
+function eachCompletion(ctx, id, apply) {
   const { grid, W, HT, rows, cols } = ctx;
   const isRow = id < HT;
-  const clue = isRow ? rows[id] : cols[id - HT];
   const n = isRow ? W : HT;
-  const st = new Uint8Array(n);
-  let off = isRow ? id * W : id - HT;
+  const clue = isRow ? rows[id] : cols[id - HT];
+  const base = isRow ? id * W : id - HT;
   const step = isRow ? 1 : W;
+  const st = new Uint8Array(n), cur = new Uint8Array(n);
+  let off = base;
   for (let i = 0; i < n; i++, off += step) st[i] = grid[off];
-  const out = [];
-  const cur = new Uint8Array(n);
+  let stop = false;
   const rec = (j, i, need) => {
-    if (out.length >= limit) return;
+    if (stop || work > workCap) return;
     if (j === clue.length) {
-      for (let k = i; k < n; k++) if (st[k] === FIL) return;
-      for (let k = i; k < n; k++) cur[k] = EMP;
-      out.push(cur.slice());
+      for (let k = i; k < n; k++) { if (st[k] === FIL) return; cur[k] = EMP; }
+      stop = apply(cur, base, step, n);
       for (let k = i; k < n; k++) cur[k] = UNK;
       return;
     }
@@ -222,118 +267,32 @@ function placementsOf(ctx, id, limit) {
         rec(j + 1, i + len === n ? n : i + len + 1, need - len - (j + 1 < clue.length ? 1 : 0));
         for (let k = i; k < i + len; k++) cur[k] = UNK;
         if (i + len < n) cur[i + len] = UNK;
+        if (stop) return;
       }
     }
     if (i < n && st[i] !== FIL) { cur[i] = EMP; rec(j, i + 1, need); cur[i] = UNK; }
   };
   rec(0, 0, clue.reduce((a, b) => a + b, 0));
-  return out;
+  return stop;
 }
 
-const MAX_ENUMERATE = 64;
-const KIDS = 4;
-
-/**
- * Probe every unknown cell: a value whose propagation contradicts cannot hold. Each probe
- * propagates only from the two lines through the cell, so a deduction is cheap.
- */
-function probe(ctx, scratch) {
-  const { W, HT } = ctx;
-  let deduced = 0;
-  for (let y = 0; y < HT; y++) {
-    for (let x = 0; x < W; x++) {
-      const at = y * W + x;
-      if (ctx.grid[at] !== UNK) continue;
-      if (work > workCap) return deduced;
-      const lines = [y, HT + x];
-      scratch.grid.set(ctx.grid);
-      scratch.grid[at] = FIL;
-      if (!propagate(scratch, lines, false)) {
-        ctx.grid[at] = EMP;
-        if (!propagate(ctx, lines, false)) return -1;
-        deduced++;
-        continue;
-      }
-      scratch.grid.set(ctx.grid);
-      scratch.grid[at] = EMP;
-      if (!propagate(scratch, lines, false)) {
-        ctx.grid[at] = FIL;
-        if (!propagate(ctx, lines, false)) return -1;
-        deduced++;
-      }
-    }
-  }
-  return deduced;
-}
-
-/** Branch candidates: the line with the fewest packings, and its packs (or a two-way cell split). */
-function branchSpecs(ctx) {
-  const { W, HT } = ctx;
+/** Depth-first search: branch on the line with the fewest completions, one completion at a time. */
+function search(grid, W, HT, rows, cols, seed) {
+  const ctx = makeCtx(grid, W, HT, rows, cols);
+  if (!propagate(ctx, seed)) return null;
+  if (ctx.unknown === 0) return ctx.grid;
   let pick = -1, best = Infinity;
   for (let y = 0; y < HT; y++) if (ctx.rowUnk[y] > 0 && ctx.rowCnt[y] < best) { best = ctx.rowCnt[y]; pick = y; }
   for (let x = 0; x < W; x++) if (ctx.colUnk[x] > 0 && ctx.colCnt[x] < best) { best = ctx.colCnt[x]; pick = HT + x; }
   if (pick < 0) return null;
-
-  const isRow = pick < HT;
-  const n = isRow ? W : HT;
-  const base = isRow ? pick * W : pick - HT;
-  const step = isRow ? 1 : W;
-
-  let list;
-  if (best <= MAX_ENUMERATE) {
-    list = placementsOf(ctx, pick, best);
-  } else {
-    // Cheap alternative: split the first unknown cell of that line in two.
-    let pos = -1, off = base;
-    for (let i = 0; i < n; i++, off += step) if (ctx.grid[off] === UNK) { pos = i; break; }
-    if (pos < 0) return null;
-    const a = new Uint8Array(n).fill(UNK), b = new Uint8Array(n).fill(UNK);
-    a[pos] = FIL;
-    b[pos] = EMP;
-    list = [a, b];
-  }
-  return { base, step, n, list };
-}
-
-/** Apply one branch packing to a copy of the grid. */
-function childGrid(ctx, specs, p) {
-  const g = ctx.grid.slice();
-  let off = specs.base;
-  for (let i = 0; i < specs.n; i++, off += specs.step) if (p[i] !== UNK) g[off] = p[i];
-  return g;
-}
-
-/**
- * Depth-first search over the packings of the most constrained line. Every candidate is probed
- * with one propagation before it is entered, so a dead branch costs one propagation and only
- * survivors become children.
- */
-function search(root, cap) {
-  const stack = [{ ctx: root, kids: null, next: 0 }];
-  let nodes = 0;
-  while (stack.length) {
-    if (work > workCap) return null;
-    const f = stack[stack.length - 1];
-    if (!f.kids) {
-      if (!propagate(f.ctx, null)) { stack.pop(); continue; }
-      if (f.ctx.unknown === 0) return f.ctx.grid;
-      const specs = branchSpecs(f.ctx);
-      if (!specs || specs.list.length === 0) { stack.pop(); continue; }
-      f.kids = [];
-      for (let i = 0; i < specs.list.length; i++) {
-        if (nodes >= cap) return null;
-        nodes++;
-        const child = makeCtx(childGrid(f.ctx, specs, specs.list[i]), f.ctx.W, f.ctx.HT, f.ctx.rows, f.ctx.cols);
-        if (propagate(child, null)) f.kids.push(child);
-        if (f.kids.length >= KIDS) break; // shortcut: at most KIDS survivors kept per node
-      }
-      f.next = 0;
-      if (f.kids.length === 0) { stack.pop(); continue; }
-    }
-    if (f.next >= f.kids.length) { stack.pop(); continue; }
-    stack.push({ ctx: f.kids[f.next++], kids: null, next: 0 });
-  }
-  return null;
+  let found = null;
+  eachCompletion(ctx, pick, (p, base, step, n) => {
+    const g = ctx.grid.slice();
+    for (let i = 0, off = base; i < n; i++, off += step) g[off] = p[i];
+    found = search(g, W, HT, rows, cols, null);
+    return found !== null || work > workCap;
+  });
+  return found;
 }
 
 /** True when every row and column clue is satisfied. */
@@ -378,11 +337,11 @@ function render(grid, W, HT) {
 }
 
 const all = readdirSync(IN).sort();
-let budget = 900000; // line solves for the whole set: the run is bounded by work, not by the clock
+let budget = 700000; // line solves for the whole set: the run is bounded by work, not by the clock
 for (let index = 0; index < all.length; index++) {
   const id = all[index];
   const workStart = work;
-  const allowance = Math.max(80000, Math.floor(budget / (all.length - index)));
+  const allowance = Math.max(50000, Math.floor(budget / (all.length - index)));
   workCap = work + allowance;
   let text;
   try {
@@ -394,18 +353,18 @@ for (let index = 0; index < all.length; index++) {
   reserve(Math.max(W, HT));
 
   const ctx = makeCtx(new Int8Array(W * HT), W, HT, rows, cols);
-  const scratch = makeCtx(new Int8Array(W * HT), W, HT, rows, cols);
+  const scratch = makeCtx(ctx.grid.slice(), W, HT, rows, cols);
   let best = null;
   if (propagate(ctx, null)) {
-    for (let round = 0; round < 8 && ctx.unknown > 0; round++) {
+    for (let round = 0; round < 6 && ctx.unknown > 0; round++) {
       const d = probe(ctx, scratch);
       if (d <= 0) break;
       propagate(ctx, null);
-      if (ctx.unknown === 0) break;
     }
-    if (ctx.unknown === 0 && check(ctx.grid, W, HT, rows, cols)) best = ctx.grid;
-    else {
-      const found = search(makeCtx(ctx.grid.slice(), W, HT, rows, cols), 4000);
+    if (ctx.unknown === 0) {
+      if (check(ctx.grid, W, HT, rows, cols)) best = ctx.grid;
+    } else {
+      const found = search(ctx.grid.slice(), W, HT, rows, cols, null);
       if (found && check(found, W, HT, rows, cols)) best = found;
     }
   }
